@@ -1,127 +1,138 @@
-import os
 import json
 import logging
+
 import requests
 from tqdm import tqdm
 
-# Настройка логирования
+
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
 
-# Константы
-CAT_API_URL = "https://cataas.com/cat"
 YANDEX_DISK_API = "https://cloud-api.yandex.net/v1/disk/resources/upload"
+YANDEX_RESOURCES_API = "https://cloud-api.yandex.net/v1/disk/resources"
 FOLDER_NAME = "Netology_Group_Cats"
 
 
-def get_cat_image(text: str) -> bytes:
-    """Получает картинку кошки через API Википедии (стабильно работает в РФ)"""
-    # Запрашиваем случайную картинку кошки через MediaWiki API
+def get_cat_image() -> bytes:
+    """Получает изображение кошки через Wikipedia/MediaWiki API.
+
+    В исходном задании использовался cataas.com, но сервис может быть
+    недоступен из РФ. Для демонстрации механики загрузки используется
+    стабильный источник изображения, а имя файла формируется из текста
+    пользователя.
+    """
     api_url = "https://ru.wikipedia.org/w/api.php"
     params = {
         "action": "query",
         "titles": "Кошка",
         "prop": "pageimages",
         "pithumbsize": "800",
-        "format": "json"
+        "format": "json",
     }
     headers = {"User-Agent": "NetologyStudentBot/1.0"}
 
-    logger.info("Загружаем картинку кошки через Wikipedia API...")
+    logger.info("Загружаю изображение кошки через Wikipedia API...")
 
-    try:
-        # Получаем ссылку на картинку
-        resp = requests.get(api_url, params=params, headers=headers, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
+    response = requests.get(api_url, params=params, headers=headers, timeout=10)
+    response.raise_for_status()
+    data = response.json()
 
-        pages = data["query"]["pages"]
-        page_id = list(pages.keys())[0]
-        image_url = pages[page_id]["thumbnail"]["source"]
+    pages = data.get("query", {}).get("pages", {})
+    if not pages:
+        raise RuntimeError("Wikipedia API не вернул данные о странице.")
 
-        # Скачиваем саму картинку
-        img_resp = requests.get(image_url, headers=headers, timeout=10)
-        if img_resp.status_code == 200:
-            return img_resp.content
-        else:
-            raise Exception(f"Ошибка скачивания картинки: {img_resp.status_code}")
+    page = next(iter(pages.values()))
+    thumbnail = page.get("thumbnail", {})
+    image_url = thumbnail.get("source")
+    if not image_url:
+        raise RuntimeError("Не удалось найти изображение на странице Wikipedia.")
 
-    except Exception as e:
-        raise Exception(f"Не удалось получить картинку: {e}")
+    image_response = requests.get(image_url, headers=headers, timeout=10)
+    image_response.raise_for_status()
+    return image_response.content
 
 
-def create_folder(token: str, path: str):
-    """Создает папку на Яндекс.Диске, если её нет"""
-    clean_token = token.strip()
+def create_folder(token: str, path: str) -> None:
+    """Создаёт папку на Яндекс.Диске, если её ещё нет."""
     headers = {
-        "Authorization": f"OAuth {clean_token}",
-        "User-Agent": "PythonRequests/2.31.0"  # Обязательный заголовок для Яндекса
+        "Authorization": f"OAuth {token}",
+        "User-Agent": "PythonRequests/2.31.0",
     }
-    params = {"path": path}
+    response = requests.put(
+        YANDEX_RESOURCES_API,
+        headers=headers,
+        params={"path": path},
+        timeout=10,
+    )
 
-    url = "https://cloud-api.yandex.net/v1/disk/resources"
-    resp = requests.put(url, headers=headers, params=params)
+    if response.status_code in (201, 409):
+        logger.info("Папка '%s' готова.", path)
+        return
 
-    if resp.status_code in [201, 409]:
-        logger.info(f"Папка '{path}' готова")
-    else:
-        raise Exception(f"Не удалось создать папку: {resp.text}")
+    raise RuntimeError(f"Не удалось создать папку: {response.text}")
 
 
-def upload_to_yandex(token: str, file_content: bytes, filename: str, folder_path: str):
-    """Загружает файл на Яндекс.Диск по воздуху"""
-    clean_token = token.strip()
-    headers = {"Authorization": f"OAuth {clean_token}"}
+def upload_to_yandex(token: str, file_content: bytes, filename: str, folder_path: str) -> str:
+    """Загружает файл на Яндекс.Диск и возвращает путь на диске."""
+    headers = {"Authorization": f"OAuth {token}"}
     full_path = f"{folder_path}/{filename}.jpg"
 
-    # Получаем ссылку для загрузки
-    params = {"path": full_path, "overwrite": "true"}
-    resp = requests.get(YANDEX_DISK_API, headers=headers, params=params)
-    resp.raise_for_status()
-    upload_url = resp.json()["href"]
+    response = requests.get(
+        YANDEX_DISK_API,
+        headers=headers,
+        params={"path": full_path, "overwrite": "true"},
+        timeout=10,
+    )
+    response.raise_for_status()
+    upload_url = response.json()["href"]
 
-    # Загружаем содержимое напрямую
-    put_resp = requests.put(upload_url, data=file_content)
-    put_resp.raise_for_status()
+    # tqdm показывает прогресс по одному шагу загрузки.
+    for _ in tqdm([0], desc="Загрузка на Яндекс.Диск"):
+        put_response = requests.put(upload_url, data=file_content, timeout=30)
+        put_response.raise_for_status()
 
-    logger.info(f"Файл '{filename}' успешно загружен")
+    logger.info("Файл '%s' успешно загружен.", filename)
     return full_path
 
 
-def save_report(report: list, filename="report.json"):
-    """Сохраняет отчет о загрузке в JSON-файл"""
-    with open(filename, "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=4)
-    logger.info(f"Отчет сохранен в {filename}")
+def save_report(report: list[dict], filename: str = "report.json") -> None:
+    """Сохраняет отчёт о загрузке в JSON-файл."""
+    with open(filename, "w", encoding="utf-8") as file:
+        json.dump(report, file, ensure_ascii=False, indent=4)
+    logger.info("Отчёт сохранён в %s", filename)
 
 
-def main():
-    text = input("Введите текст для картинки кошки: ").strip()
+def main() -> None:
+    text = input("Введите текст для названия картинки: ").strip()
     token = input("Введите токен Яндекс.Диска: ").strip()
 
     if not text or not token:
-        logger.error("Текст и токен не могут быть пустыми!")
+        logger.error("Текст и токен не могут быть пустыми.")
         return
 
     try:
         create_folder(token, FOLDER_NAME)
-        image_data = get_cat_image(text)
+        image_data = get_cat_image()
         file_path = upload_to_yandex(token, image_data, text, FOLDER_NAME)
 
-        report = [{
-            "filename": f"{text}.jpg",
-            "path_on_disk": file_path,
-            "size_bytes": len(image_data)
-        }]
+        report = [
+            {
+                "filename": f"{text}.jpg",
+                "path_on_disk": file_path,
+                "size_bytes": len(image_data),
+            }
+        ]
         save_report(report)
 
-        print("\n✅ Резервное копирование завершено успешно!")
+        print("\nРезервное копирование завершено успешно.")
 
-    except Exception as e:
-        logger.error(f"Произошла ошибка: {e}")
+    except requests.RequestException as error:
+        logger.error("Ошибка сети или API: %s", error)
+    except Exception as error:
+        logger.error("Произошла ошибка: %s", error)
 
 
 if __name__ == "__main__":
